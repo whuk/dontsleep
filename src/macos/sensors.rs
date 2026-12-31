@@ -36,6 +36,25 @@ unsafe extern "C" {
     fn IOPSGetProvidingPowerSourceType(snapshot: CFTypeRef) -> CFStringRef;
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGGetOnlineDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+    fn CGDisplayIsBuiltin(display: u32) -> u32;
+}
+
+pub fn has_external_display() -> bool {
+    let mut displays = [0u32; 16];
+    let mut count = 0;
+    // SAFETY: 배열 길이를 그대로 넘기고, 채워진 개수만큼만 읽는다.
+    unsafe {
+        CGGetOnlineDisplayList(displays.len() as u32, displays.as_mut_ptr(), &mut count) == 0
+            && displays
+                .iter()
+                .take(count as usize)
+                .any(|&d| CGDisplayIsBuiltin(d) == 0)
+    }
+}
+
 pub fn read() -> io::Result<Reading> {
     let root = PowerRoot::open()?;
     Ok(Reading {

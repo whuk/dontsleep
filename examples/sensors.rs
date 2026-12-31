@@ -3,6 +3,10 @@
 #[cfg(target_os = "macos")]
 fn main() -> std::io::Result<()> {
     println!("{:?}", dontsleep::macos::sensors::read()?);
+    println!(
+        "외부 모니터: {}",
+        dontsleep::macos::sensors::has_external_display()
+    );
     Ok(())
 }
 

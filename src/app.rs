@@ -1,0 +1,227 @@
+//! 메뉴 막대 아이콘과 메뉴. 상태 확인과 도우미 통신은 작업 스레드가 맡는다.
+
+use std::error::Error;
+use std::fs::{File, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use dontsleep::macos::controller::{Controller, Device, View};
+use dontsleep::macos::sensors::{self, Reading};
+use dontsleep::macos::{client, login};
+use dontsleep::protocol::{Request, Response, SOCKET};
+use dontsleep::{icon, settings};
+use tao::event::{Event, StartCause};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+const TICK: Duration = Duration::from_secs(5);
+const ICON_SIZE: u32 = 44;
+
+enum UiEvent {
+    Menu(MenuEvent),
+    View(View),
+    /// 작업 스레드가 설정을 되돌리고 끝났다.
+    Stopped,
+}
+
+enum WorkerCommand {
+    Want(bool),
+    Quit,
+}
+
+pub fn run() -> Result<(), Box<dyn Error>> {
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME을 알 수 없습니다")?);
+    let support = home.join("Library/Application Support/dontsleep");
+    std::fs::create_dir_all(&support)?;
+    let Some(_lock) = lock(&support.join("lock"))? else {
+        eprintln!("dontsleep이 이미 실행 중입니다");
+        return Ok(());
+    };
+    let state = support.join("state.json");
+    let agents = home.join("Library/LaunchAgents");
+    let exe = std::env::current_exe()?;
+    let mut wanted = settings::load(&state);
+
+    let mut event_loop = EventLoopBuilder::<UiEvent>::with_user_event().build();
+    event_loop.set_activation_policy(ActivationPolicy::Accessory); // Dock에 보이지 않게
+
+    let proxy = event_loop.create_proxy();
+    MenuEvent::set_event_handler(Some(Arc::new(move |e| {
+        let _ = proxy.send_event(UiEvent::Menu(e));
+    })));
+
+    let (commands, inbox) = mpsc::channel();
+    let proxy = event_loop.create_proxy();
+    thread::spawn(move || work(wanted, inbox, proxy));
+
+    let mut ui: Option<Ui> = None;
+    event_loop.run(move |event, _, flow| {
+        let _ = &_lock; // 앱이 끝날 때까지 잠금을 쥔다
+        *flow = ControlFlow::Wait;
+        match event {
+            Event::NewEvents(StartCause::Init) => match Ui::new(wanted, login::is_enabled(&agents))
+            {
+                Ok(built) => ui = Some(built),
+                Err(e) => {
+                    eprintln!("dontsleep: 아이콘을 만들 수 없음: {e}");
+                    *flow = ControlFlow::ExitWithCode(1);
+                }
+            },
+            Event::UserEvent(UiEvent::View(view)) => {
+                if let Some(ui) = &mut ui {
+                    ui.show(view);
+                }
+            }
+            Event::UserEvent(UiEvent::Stopped) => *flow = ControlFlow::Exit,
+            Event::UserEvent(UiEvent::Menu(e)) => {
+                let Some(ui) = &ui else { return };
+                if e.id == ui.toggle.id() {
+                    wanted = !wanted;
+                    ui.toggle.set_text(toggle_text(wanted));
+                    if let Err(e) = settings::save(&state, wanted) {
+                        eprintln!("dontsleep: 설정을 저장할 수 없음: {e}");
+                    }
+                    let _ = commands.send(WorkerCommand::Want(wanted));
+                } else if e.id == ui.login.id() {
+                    if let Err(e) = login::set_enabled(&agents, &exe, !login::is_enabled(&agents)) {
+                        eprintln!("dontsleep: 자동 실행을 바꿀 수 없음: {e}");
+                    }
+                    ui.login.set_checked(login::is_enabled(&agents));
+                } else if e.id == ui.quit.id() && commands.send(WorkerCommand::Quit).is_err() {
+                    *flow = ControlFlow::Exit;
+                }
+            }
+            _ => {}
+        }
+    })
+}
+
+/// 이미 다른 앱이 쥐고 있으면 `None`.
+fn lock(path: &Path) -> io::Result<Option<File>> {
+    let file = File::create(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+fn work(mut wanted: bool, inbox: Receiver<WorkerCommand>, ui: EventLoopProxy<UiEvent>) {
+    let mut controller = Controller::new();
+    let mut mac = Mac;
+    loop {
+        let view = controller.tick(wanted, Instant::now(), &mut mac);
+        let _ = ui.send_event(UiEvent::View(view));
+        match inbox.recv_timeout(TICK) {
+            Ok(WorkerCommand::Want(on)) => wanted = on,
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(WorkerCommand::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    controller.shutdown(&mut mac);
+    let _ = ui.send_event(UiEvent::Stopped);
+}
+
+struct Mac;
+
+impl Device for Mac {
+    fn read(&mut self) -> io::Result<Reading> {
+        sensors::read()
+    }
+
+    fn send(&mut self, req: Request) -> io::Result<Response> {
+        client::send(Path::new(SOCKET), req)
+    }
+
+    fn display_off(&mut self) {
+        if sensors::has_external_display() {
+            return; // 외부 모니터로 작업 중일 수 있다
+        }
+        if let Err(e) = Command::new("/usr/bin/pmset")
+            .arg("displaysleepnow")
+            .status()
+        {
+            eprintln!("dontsleep: 화면을 끌 수 없음: {e}");
+        }
+    }
+}
+
+struct Ui {
+    tray: TrayIcon,
+    toggle: MenuItem,
+    status: MenuItem,
+    login: CheckMenuItem,
+    quit: MenuItem,
+    shown: View,
+}
+
+impl Ui {
+    fn new(wanted: bool, login_on: bool) -> Result<Self, Box<dyn Error>> {
+        let shown = View::off("확인 중…");
+        let toggle = MenuItem::new(toggle_text(wanted), true, None);
+        let status = MenuItem::new(&shown.status, false, None);
+        let login = CheckMenuItem::new("로그인 시 자동 실행", true, login_on, None);
+        let quit = MenuItem::new("종료", true, None);
+        let menu = Menu::new();
+        menu.append_items(&[
+            &status,
+            &toggle,
+            &PredefinedMenuItem::separator(),
+            &login,
+            &PredefinedMenuItem::separator(),
+            &quit,
+        ])?;
+        let tray = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_icon_templated(shell_icon(false)?) // 밝은/어두운 메뉴 막대에 맞춰 색이 바뀐다
+            .with_tooltip(tooltip(&shown))
+            .build()?;
+        Ok(Self {
+            tray,
+            toggle,
+            status,
+            login,
+            quit,
+            shown,
+        })
+    }
+
+    fn show(&mut self, view: View) {
+        if view == self.shown {
+            return;
+        }
+        if view.active != self.shown.active {
+            let result = shell_icon(view.active)
+                .and_then(|icon| Ok(self.tray.set_icon_templated(Some(icon))?));
+            if let Err(e) = result {
+                eprintln!("dontsleep: 아이콘을 바꿀 수 없음: {e}");
+            }
+        }
+        self.status.set_text(&view.status);
+        let _ = self.tray.set_tooltip(Some(tooltip(&view)));
+        self.shown = view;
+    }
+}
+
+fn toggle_text(wanted: bool) -> &'static str {
+    if wanted { "끄기" } else { "켜기" }
+}
+
+fn tooltip(view: &View) -> String {
+    format!("dontsleep: {}", view.status)
+}
+
+fn shell_icon(filled: bool) -> Result<Icon, Box<dyn Error>> {
+    Ok(Icon::from_rgba(
+        icon::shell(filled, ICON_SIZE),
+        ICON_SIZE,
+        ICON_SIZE,
+    )?)
+}
