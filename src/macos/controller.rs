@@ -38,8 +38,13 @@ impl Controller {
     pub fn tick(&mut self, settings: Settings, device: &mut impl Device) -> View {
         let reading = match device.read() {
             Ok(reading) => reading,
-            // 상태를 모르면 갱신하지 않는다. 도우미가 곧 원래대로 되돌린다.
-            Err(e) => return View::off(format!("적용 실패: {e}")),
+            Err(e) => {
+                // 상태를 모르면 갱신하지 않는다. 도우미가 곧 원래대로 되돌린다.
+                if !settings.wanted {
+                    self.shutdown(device);
+                }
+                return View::off(format!("상태를 읽을 수 없음: {e}"));
+            }
         };
         if !reading.lid_closed {
             self.display_off_sent = false;
@@ -84,7 +89,7 @@ impl Controller {
                 self.held = false;
                 return View::off("도우미가 설치되지 않음");
             }
-            Err(e) => return View::off(format!("적용 실패: {e}")),
+            Err(e) => return View::off(format!("적용 실패: {}", describe(&e))),
         }
         if !device.read().is_ok_and(|r| r.sleep_disabled) {
             return View::off("적용 실패: 설정이 바뀌지 않았습니다");
@@ -104,6 +109,7 @@ impl Controller {
     }
 
     fn release(&mut self, wanted: bool, device: &mut impl Device) -> View {
+        let mut failed = false;
         if self.held || self.sleep_pending {
             let req = if self.sleep_pending {
                 Request::Sleep
@@ -115,13 +121,17 @@ impl Controller {
                     self.held = false;
                     self.sleep_pending = false;
                 }
-                // 도우미가 사라졌다면 다시 뜰 때 스스로 되돌린다.
+                // 도우미가 지워졌다. 지울 때 스스로 되돌린다.
                 Err(e) if is_missing(&e) => self.held = false,
-                _ => return View::off("해제 실패 - 다시 시도하는 중"),
+                _ => failed = true,
             }
         }
         if device.read().is_ok_and(|r| r.sleep_disabled) {
-            return View::off("주의: 시스템의 잠자기 방지가 켜져 있음");
+            return View::off(if failed {
+                "해제 실패 - 다시 시도하는 중"
+            } else {
+                "주의: 시스템의 잠자기 방지가 켜져 있음"
+            });
         }
         View::off(match (wanted, self.policy.is_hot()) {
             (false, _) => "꺼짐",
@@ -141,10 +151,15 @@ impl View {
 }
 
 fn is_missing(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-    )
+    e.kind() == io::ErrorKind::NotFound
+}
+
+fn describe(e: &io::Error) -> String {
+    use io::ErrorKind::*;
+    match e.kind() {
+        WouldBlock | TimedOut | ConnectionRefused => "도우미가 응답하지 않음".into(),
+        _ => e.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -160,6 +175,8 @@ mod tests {
         sleep_disabled: bool,
         helper: Result<(), io::ErrorKind>,
         applies: bool,
+        read_fails: bool,
+        refuses: bool,
         sent: Vec<Request>,
         display_offs: usize,
     }
@@ -173,6 +190,8 @@ mod tests {
                 sleep_disabled: false,
                 helper: Ok(()),
                 applies: true,
+                read_fails: false,
+                refuses: false,
                 sent: vec![],
                 display_offs: 0,
             }
@@ -181,6 +200,9 @@ mod tests {
 
     impl Device for Fake {
         fn read(&mut self) -> io::Result<Reading> {
+            if self.read_fails {
+                return Err(io::Error::other("읽기 실패"));
+            }
             Ok(Reading {
                 lid_closed: self.lid_closed,
                 power: self.power,
@@ -191,6 +213,9 @@ mod tests {
         fn send(&mut self, req: Request) -> io::Result<Response> {
             self.sent.push(req);
             self.helper.map_err(io::Error::from)?;
+            if self.refuses {
+                return Ok(Response::Err("pmset 실패".into()));
+            }
             match req {
                 Request::Hold => self.sleep_disabled = self.applies,
                 Request::Release | Request::Sleep => self.sleep_disabled = false,
@@ -250,23 +275,59 @@ mod tests {
 
     #[test]
     fn missing_helper_is_reported() {
-        for kind in [io::ErrorKind::NotFound, io::ErrorKind::ConnectionRefused] {
+        let (mut c, mut d) = (Controller::new(), Fake::new());
+        d.helper = Err(io::ErrorKind::NotFound);
+        assert_eq!(
+            c.tick(set(true), &mut d),
+            view(false, "도우미가 설치되지 않음")
+        );
+    }
+
+    #[test]
+    fn silent_helper_is_reported() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::ConnectionRefused,
+        ] {
             let (mut c, mut d) = (Controller::new(), Fake::new());
             d.helper = Err(kind);
             assert_eq!(
                 c.tick(set(true), &mut d),
-                view(false, "도우미가 설치되지 않음")
+                view(false, "적용 실패: 도우미가 응답하지 않음")
             );
         }
     }
 
     #[test]
-    fn silent_helper_is_reported() {
+    fn helper_error_is_reported() {
         let (mut c, mut d) = (Controller::new(), Fake::new());
-        d.helper = Err(io::ErrorKind::WouldBlock);
-        let got = c.tick(set(true), &mut d);
-        assert!(!got.active);
-        assert!(got.status.starts_with("적용 실패: "), "{}", got.status);
+        d.refuses = true;
+        assert_eq!(
+            c.tick(set(true), &mut d),
+            view(false, "적용 실패: pmset 실패")
+        );
+    }
+
+    #[test]
+    fn switching_off_releases_even_when_reading_fails() {
+        let (mut c, mut d) = (Controller::new(), Fake::new());
+        c.tick(set(true), &mut d);
+        d.read_fails = true;
+        d.sent.clear();
+        let got = c.tick(set(false), &mut d);
+        assert_eq!(got, view(false, "상태를 읽을 수 없음: 읽기 실패"));
+        assert_eq!(d.sent, [Request::Release]);
+    }
+
+    #[test]
+    fn reading_failure_while_on_lets_the_lease_lapse() {
+        let (mut c, mut d) = (Controller::new(), Fake::new());
+        c.tick(set(true), &mut d);
+        d.read_fails = true;
+        d.sent.clear();
+        assert!(!c.tick(set(true), &mut d).active);
+        assert_eq!(d.sent, []);
     }
 
     #[test]
@@ -417,7 +478,19 @@ mod tests {
         // 켜진 동안 도우미가 사라진 경우
         let (mut c, mut d) = (Controller::new(), Fake::new());
         c.tick(set(true), &mut d);
-        d.helper = Err(io::ErrorKind::ConnectionRefused);
+        d.helper = Err(io::ErrorKind::NotFound);
         assert_eq!(c.tick(set(false), &mut d), warning);
+        // 도우미가 멈춘 경우에는 계속 해제를 시도한다
+        let (mut c, mut d) = (Controller::new(), Fake::new());
+        c.tick(set(true), &mut d);
+        d.sent.clear();
+        d.helper = Err(io::ErrorKind::ConnectionRefused);
+        for _ in 0..2 {
+            assert_eq!(
+                c.tick(set(false), &mut d),
+                view(false, "해제 실패 - 다시 시도하는 중")
+            );
+        }
+        assert_eq!(d.sent, [Request::Release; 2]);
     }
 }

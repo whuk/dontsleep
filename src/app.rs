@@ -13,7 +13,7 @@ use std::time::Duration;
 use dontsleep::icon;
 use dontsleep::macos::controller::{Controller, Device, View};
 use dontsleep::macos::sensors::{self, Reading};
-use dontsleep::macos::{activity, client, login};
+use dontsleep::macos::{activity, client, installer, login};
 use dontsleep::protocol::{Request, Response, SOCKET};
 use dontsleep::settings::{self, BATTERY_LIMITS, DEFAULT_BATTERY_LIMIT, Settings};
 use tao::event::{Event, StartCause};
@@ -28,6 +28,8 @@ const ICON_SIZE: u32 = 44;
 enum UiEvent {
     Menu(MenuEvent),
     View(View),
+    /// 도우미 설치 창이 닫혔다.
+    InstallDone,
     /// 작업 스레드가 설정을 되돌리고 끝났다.
     Stopped,
 }
@@ -58,6 +60,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let _ = proxy.send_event(UiEvent::Menu(e));
     })));
 
+    // 앱을 옮겼을 수 있으니 자동 실행 경로를 지금 위치로 맞춘다.
+    if login::is_enabled(&agents) {
+        login::set_enabled(&agents, &exe, true)?;
+    }
+
+    let install_proxy = event_loop.create_proxy();
     let (commands, inbox) = mpsc::channel();
     let proxy = event_loop.create_proxy();
     thread::spawn(move || work(current, inbox, proxy));
@@ -82,6 +90,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     ui.show(view);
                 }
             }
+            Event::UserEvent(UiEvent::InstallDone) => {
+                if let Some(ui) = &ui {
+                    ui.show_installed();
+                }
+                let _ = commands.send(WorkerCommand::Apply(current)); // 바로 다시 확인한다
+            }
             Event::UserEvent(UiEvent::Stopped) => *flow = ControlFlow::Exit,
             Event::UserEvent(UiEvent::Menu(e)) => {
                 let Some(ui) = &ui else { return };
@@ -93,14 +107,23 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                     ui.show_settings(current);
                     if let Err(e) = settings::save(&state, current) {
-                        eprintln!("dontsleep: 설정을 저장할 수 없음: {e}");
+                        alert(format!("설정을 저장할 수 없습니다: {e}"));
                     }
                     let _ = commands.send(WorkerCommand::Apply(current));
                 } else if e.id == ui.login.id() {
                     if let Err(e) = login::set_enabled(&agents, &exe, !login::is_enabled(&agents)) {
-                        eprintln!("dontsleep: 자동 실행을 바꿀 수 없음: {e}");
+                        alert(format!("자동 실행을 바꿀 수 없습니다: {e}"));
                     }
                     ui.login.set_checked(login::is_enabled(&agents));
+                } else if e.id == ui.install.id() {
+                    ui.install.set_enabled(false);
+                    let (exe, done) = (exe.clone(), install_proxy.clone());
+                    thread::spawn(move || {
+                        if let Err(e) = installer::install(&exe) {
+                            alert(format!("도우미를 설치할 수 없습니다: {e}"));
+                        }
+                        let _ = done.send_event(UiEvent::InstallDone);
+                    });
                 } else if e.id == ui.quit.id() && commands.send(WorkerCommand::Quit).is_err() {
                     *flow = ControlFlow::Exit;
                 }
@@ -151,12 +174,15 @@ impl Device for Mac {
         if sensors::has_external_display() {
             return; // 외부 모니터로 작업 중일 수 있다
         }
-        if let Err(e) = Command::new("/usr/bin/pmset")
-            .arg("displaysleepnow")
-            .status()
-        {
-            eprintln!("dontsleep: 화면을 끌 수 없음: {e}");
-        }
+        // 멈춰도 상태 확인이 막히지 않게 따로 돌린다.
+        thread::spawn(|| {
+            let result = Command::new("/usr/bin/pmset")
+                .arg("displaysleepnow")
+                .status();
+            if let Err(e) = result {
+                eprintln!("dontsleep: 화면을 끌 수 없음: {e}");
+            }
+        });
     }
 }
 
@@ -166,6 +192,7 @@ struct Ui {
     status: MenuItem,
     /// 배터리 한도(%)와 그 메뉴 항목.
     limits: Vec<(u8, CheckMenuItem)>,
+    install: MenuItem,
     login: CheckMenuItem,
     quit: MenuItem,
     shown: View,
@@ -190,6 +217,7 @@ impl Ui {
         for (_, item) in &limits {
             limit_menu.append(item)?;
         }
+        let install = MenuItem::new("", true, None);
         let login = CheckMenuItem::new("로그인 시 자동 실행", true, login_on, None);
         let quit = MenuItem::new("종료", true, None);
         let menu = Menu::new();
@@ -198,6 +226,7 @@ impl Ui {
             &toggle,
             &PredefinedMenuItem::separator(),
             &limit_menu,
+            &install,
             &login,
             &PredefinedMenuItem::separator(),
             &quit,
@@ -212,11 +241,13 @@ impl Ui {
             toggle,
             status,
             limits,
+            install,
             login,
             quit,
             shown,
         };
         ui.show_settings(settings);
+        ui.show_installed();
         Ok(ui)
     }
 
@@ -227,7 +258,17 @@ impl Ui {
         }
     }
 
-    fn show(&mut self, view: View) {
+    fn show_installed(&self) {
+        let installed = installer::is_installed();
+        self.install.set_enabled(!installed);
+        self.install.set_text(if installed {
+            "도우미 설치됨"
+        } else {
+            "도우미 설치…"
+        });
+    }
+
+    fn show(&mut self, mut view: View) {
         if view == self.shown {
             return;
         }
@@ -236,12 +277,26 @@ impl Ui {
                 .and_then(|icon| Ok(self.tray.set_icon_templated(Some(icon))?));
             if let Err(e) = result {
                 eprintln!("dontsleep: 아이콘을 바꿀 수 없음: {e}");
+                view.active = self.shown.active; // 다음 확인 때 다시 바꾼다
             }
         }
         self.status.set_text(&view.status);
         let _ = self.tray.set_tooltip(Some(tooltip(&view)));
         self.shown = view;
     }
+}
+
+/// 메뉴를 막지 않고 알림 창을 띄운다.
+fn alert(message: String) {
+    eprintln!("dontsleep: {message}");
+    thread::spawn(move || {
+        let _ = Command::new("/usr/bin/osascript")
+            .args(["-e", "on run argv", "-e"])
+            .arg("display alert \"dontsleep\" message (item 1 of argv)")
+            .args(["-e", "end run"])
+            .arg(message)
+            .output();
+    });
 }
 
 fn toggle_text(wanted: bool) -> &'static str {

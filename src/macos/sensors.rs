@@ -57,6 +57,10 @@ pub fn has_external_display() -> bool {
     }
 }
 
+pub fn sleep_disabled() -> io::Result<bool> {
+    Ok(PowerRoot::open()?.flag("SleepDisabled").unwrap_or(false))
+}
+
 pub fn read() -> io::Result<Reading> {
     let root = PowerRoot::open()?;
     Ok(Reading {
