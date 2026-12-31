@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use dontsleep::macos::controller::{Controller, Device, View};
 use dontsleep::macos::sensors::{self, Reading};
-use dontsleep::macos::{client, login};
+use dontsleep::macos::{activity, client, login};
 use dontsleep::protocol::{Request, Response, SOCKET};
 use dontsleep::{icon, settings};
 use tao::event::{Event, StartCause};
@@ -61,9 +61,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let proxy = event_loop.create_proxy();
     thread::spawn(move || work(wanted, inbox, proxy));
 
+    let activity = activity::prevent_app_nap();
     let mut ui: Option<Ui> = None;
     event_loop.run(move |event, _, flow| {
-        let _ = &_lock; // 앱이 끝날 때까지 잠금을 쥔다
+        let _ = (&_lock, &activity); // 앱이 끝날 때까지 쥔다
         *flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => match Ui::new(wanted, login::is_enabled(&agents))

@@ -25,6 +25,8 @@ pub struct View {
 pub struct Controller {
     policy: Policy,
     held: bool,
+    /// 잠자기 명령을 보내야 하는데 아직 확인을 못 받았는지.
+    sleep_pending: bool,
     display_off_sent: bool,
 }
 
@@ -49,10 +51,17 @@ impl Controller {
             thermal: reading.thermal,
         };
         match self.policy.step(input, now) {
-            Decision::Hold => self.hold(reading.lid_closed, now, device),
-            Decision::Release => self.release(Request::Release, wanted, device),
-            Decision::ReleaseAndSleep => self.release(Request::Sleep, wanted, device),
+            Decision::Hold => {
+                self.sleep_pending = false;
+                return self.hold(reading.lid_closed, now, device);
+            }
+            Decision::Release => {}
+            Decision::ReleaseAndSleep => self.sleep_pending = self.held,
         }
+        if !wanted || !reading.lid_closed {
+            self.sleep_pending = false;
+        }
+        self.release(wanted, device)
     }
 
     /// 앱을 끝내기 전에 원래 설정으로 되돌린다.
@@ -93,14 +102,25 @@ impl Controller {
         }
     }
 
-    fn release(&mut self, req: Request, wanted: bool, device: &mut impl Device) -> View {
-        if self.held {
+    fn release(&mut self, wanted: bool, device: &mut impl Device) -> View {
+        if self.held || self.sleep_pending {
+            let req = if self.sleep_pending {
+                Request::Sleep
+            } else {
+                Request::Release
+            };
             match device.send(req) {
-                Ok(Response::Released) => self.held = false,
+                Ok(Response::Released) => {
+                    self.held = false;
+                    self.sleep_pending = false;
+                }
                 // 도우미가 사라졌다면 다시 뜰 때 스스로 되돌린다.
                 Err(e) if is_missing(&e) => self.held = false,
                 _ => return View::off("해제 실패 - 다시 시도하는 중"),
             }
+        }
+        if device.read().is_ok_and(|r| r.sleep_disabled) {
+            return View::off("주의: 시스템의 잠자기 방지가 켜져 있음");
         }
         View::off(match (wanted, self.policy.is_hot()) {
             (false, _) => "꺼짐",
@@ -335,5 +355,58 @@ mod tests {
         c.tick(true, Instant::now(), &mut d);
         c.shutdown(&mut d);
         assert_eq!(d.sent, [Request::Hold, Request::Release]);
+    }
+
+    /// 유예가 끝나 잠자기를 보내야 하는 순간까지 진행한다.
+    fn until_expiry(c: &mut Controller, d: &mut Fake) -> Instant {
+        let start = Instant::now();
+        d.lid_closed = true;
+        d.on_ac = false;
+        c.tick(true, start, d);
+        d.sent.clear();
+        start + Duration::from_secs(600)
+    }
+
+    #[test]
+    fn failed_sleep_is_retried() {
+        let (mut c, mut d) = (Controller::new(), Fake::new());
+        let end = until_expiry(&mut c, &mut d);
+        d.helper = Err(io::ErrorKind::WouldBlock);
+        c.tick(true, end, &mut d);
+        d.helper = Ok(());
+        c.tick(true, end, &mut d);
+        c.tick(true, end, &mut d);
+        assert_eq!(d.sent, [Request::Sleep, Request::Sleep]);
+    }
+
+    #[test]
+    fn pending_sleep_is_cancelled_by_opening_lid_or_switching_off() {
+        for (wanted, lid_closed, expected) in [
+            (true, false, Request::Hold),
+            (false, true, Request::Release),
+        ] {
+            let (mut c, mut d) = (Controller::new(), Fake::new());
+            let end = until_expiry(&mut c, &mut d);
+            d.helper = Err(io::ErrorKind::WouldBlock);
+            c.tick(true, end, &mut d);
+            d.helper = Ok(());
+            d.lid_closed = lid_closed;
+            c.tick(wanted, end, &mut d);
+            assert_eq!(d.sent, [Request::Sleep, expected]);
+        }
+    }
+
+    #[test]
+    fn leftover_prevention_is_never_shown_as_plain_off() {
+        let warning = view(false, "주의: 시스템의 잠자기 방지가 켜져 있음");
+        // 켜기 전부터 남아 있던 경우
+        let (mut c, mut d) = (Controller::new(), Fake::new());
+        d.sleep_disabled = true;
+        assert_eq!(c.tick(false, Instant::now(), &mut d), warning);
+        // 켜진 동안 도우미가 사라진 경우
+        let (mut c, mut d) = (Controller::new(), Fake::new());
+        c.tick(true, Instant::now(), &mut d);
+        d.helper = Err(io::ErrorKind::ConnectionRefused);
+        assert_eq!(c.tick(false, Instant::now(), &mut d), warning);
     }
 }
