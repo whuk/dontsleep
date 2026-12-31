@@ -104,10 +104,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             Event::UserEvent(UiEvent::Stopped) => *flow = ControlFlow::Exit,
             Event::UserEvent(UiEvent::Menu(e)) => {
                 let Some(ui) = &mut ui else { return };
-                let limit = ui.limits.iter().find(|(_, item)| e.id == item.id());
+                let limit = ui
+                    .limits
+                    .iter()
+                    .find(|(_, item)| e.id == item.id())
+                    .map(|(percent, _)| *percent);
                 if e.id == ui.toggle.id() || limit.is_some() {
                     match limit {
-                        Some((percent, _)) => current.min_battery = *percent,
+                        Some(percent) => current.min_battery = percent,
                         None => current.wanted = !current.wanted,
                     }
                     ui.show_settings(current);
@@ -115,21 +119,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         alert(format!("설정을 저장할 수 없습니다: {e}"));
                     }
                     let _ = commands.send(WorkerCommand::Apply(current));
+                    // 도우미 없이는 켤 수 없으니 바로 설치로 잇는다.
+                    if limit.is_none() && current.wanted && !ui.helper_ok {
+                        ui.start_install(&exe, &install_proxy);
+                    }
                 } else if e.id == ui.login.id() {
                     if let Err(e) = login::set_enabled(&agents, &exe, !login::is_enabled(&agents)) {
                         alert(format!("자동 실행을 바꿀 수 없습니다: {e}"));
                     }
                     ui.login.set_checked(login::is_enabled(&agents));
                 } else if e.id == ui.install.id() {
-                    ui.installing = true;
-                    ui.install.set_enabled(false);
-                    let (exe, done) = (exe.clone(), install_proxy.clone());
-                    thread::spawn(move || {
-                        if let Err(e) = installer::install(&exe) {
-                            alert(format!("도우미를 설치할 수 없습니다: {e}"));
-                        }
-                        let _ = done.send_event(UiEvent::InstallDone);
-                    });
+                    ui.start_install(&exe, &install_proxy);
                 } else if e.id == ui.quit.id() && commands.send(WorkerCommand::Quit).is_err() {
                     *flow = ControlFlow::Exit;
                 }
@@ -202,6 +202,7 @@ struct Ui {
     install: MenuItem,
     /// 설치 창이 떠 있는 동안에는 메뉴 항목을 막아 둔다.
     installing: bool,
+    helper_ok: bool,
     login: CheckMenuItem,
     quit: MenuItem,
     shown: View,
@@ -252,6 +253,7 @@ impl Ui {
             limits,
             install,
             installing: false,
+            helper_ok: true,
             login,
             quit,
             shown,
@@ -267,7 +269,23 @@ impl Ui {
         }
     }
 
-    fn show_helper(&self, ok: bool) {
+    fn start_install(&mut self, exe: &Path, done: &EventLoopProxy<UiEvent>) {
+        if self.installing {
+            return;
+        }
+        self.installing = true;
+        self.install.set_enabled(false);
+        let (exe, done) = (exe.to_path_buf(), done.clone());
+        thread::spawn(move || {
+            if let Err(e) = installer::install(&exe) {
+                alert(format!("도우미를 설치할 수 없습니다: {e}"));
+            }
+            let _ = done.send_event(UiEvent::InstallDone);
+        });
+    }
+
+    fn show_helper(&mut self, ok: bool) {
+        self.helper_ok = ok;
         if self.installing {
             return;
         }
