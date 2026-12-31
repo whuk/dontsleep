@@ -8,17 +8,18 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use dontsleep::icon;
 use dontsleep::macos::controller::{Controller, Device, View};
 use dontsleep::macos::sensors::{self, Reading};
 use dontsleep::macos::{activity, client, login};
 use dontsleep::protocol::{Request, Response, SOCKET};
-use dontsleep::{icon, settings};
+use dontsleep::settings::{self, BATTERY_LIMITS, DEFAULT_BATTERY_LIMIT, Settings};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 const TICK: Duration = Duration::from_secs(5);
@@ -32,7 +33,7 @@ enum UiEvent {
 }
 
 enum WorkerCommand {
-    Want(bool),
+    Apply(Settings),
     Quit,
 }
 
@@ -47,7 +48,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let state = support.join("state.json");
     let agents = home.join("Library/LaunchAgents");
     let exe = std::env::current_exe()?;
-    let mut wanted = settings::load(&state);
+    let mut current = settings::load(&state);
 
     let mut event_loop = EventLoopBuilder::<UiEvent>::with_user_event().build();
     event_loop.set_activation_policy(ActivationPolicy::Accessory); // Dock에 보이지 않게
@@ -59,7 +60,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let (commands, inbox) = mpsc::channel();
     let proxy = event_loop.create_proxy();
-    thread::spawn(move || work(wanted, inbox, proxy));
+    thread::spawn(move || work(current, inbox, proxy));
 
     let activity = activity::prevent_app_nap();
     let mut ui: Option<Ui> = None;
@@ -67,14 +68,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let _ = (&_lock, &activity); // 앱이 끝날 때까지 쥔다
         *flow = ControlFlow::Wait;
         match event {
-            Event::NewEvents(StartCause::Init) => match Ui::new(wanted, login::is_enabled(&agents))
-            {
-                Ok(built) => ui = Some(built),
-                Err(e) => {
-                    eprintln!("dontsleep: 아이콘을 만들 수 없음: {e}");
-                    *flow = ControlFlow::ExitWithCode(1);
+            Event::NewEvents(StartCause::Init) => {
+                match Ui::new(current, login::is_enabled(&agents)) {
+                    Ok(built) => ui = Some(built),
+                    Err(e) => {
+                        eprintln!("dontsleep: 아이콘을 만들 수 없음: {e}");
+                        *flow = ControlFlow::ExitWithCode(1);
+                    }
                 }
-            },
+            }
             Event::UserEvent(UiEvent::View(view)) => {
                 if let Some(ui) = &mut ui {
                     ui.show(view);
@@ -83,13 +85,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             Event::UserEvent(UiEvent::Stopped) => *flow = ControlFlow::Exit,
             Event::UserEvent(UiEvent::Menu(e)) => {
                 let Some(ui) = &ui else { return };
-                if e.id == ui.toggle.id() {
-                    wanted = !wanted;
-                    ui.toggle.set_text(toggle_text(wanted));
-                    if let Err(e) = settings::save(&state, wanted) {
+                let limit = ui.limits.iter().find(|(_, item)| e.id == item.id());
+                if e.id == ui.toggle.id() || limit.is_some() {
+                    match limit {
+                        Some((percent, _)) => current.min_battery = *percent,
+                        None => current.wanted = !current.wanted,
+                    }
+                    ui.show_settings(current);
+                    if let Err(e) = settings::save(&state, current) {
                         eprintln!("dontsleep: 설정을 저장할 수 없음: {e}");
                     }
-                    let _ = commands.send(WorkerCommand::Want(wanted));
+                    let _ = commands.send(WorkerCommand::Apply(current));
                 } else if e.id == ui.login.id() {
                     if let Err(e) = login::set_enabled(&agents, &exe, !login::is_enabled(&agents)) {
                         eprintln!("dontsleep: 자동 실행을 바꿀 수 없음: {e}");
@@ -114,14 +120,14 @@ fn lock(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
-fn work(mut wanted: bool, inbox: Receiver<WorkerCommand>, ui: EventLoopProxy<UiEvent>) {
+fn work(mut settings: Settings, inbox: Receiver<WorkerCommand>, ui: EventLoopProxy<UiEvent>) {
     let mut controller = Controller::new();
     let mut mac = Mac;
     loop {
-        let view = controller.tick(wanted, Instant::now(), &mut mac);
+        let view = controller.tick(settings, &mut mac);
         let _ = ui.send_event(UiEvent::View(view));
         match inbox.recv_timeout(TICK) {
-            Ok(WorkerCommand::Want(on)) => wanted = on,
+            Ok(WorkerCommand::Apply(new)) => settings = new,
             Err(RecvTimeoutError::Timeout) => {}
             Ok(WorkerCommand::Quit) | Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -158,16 +164,32 @@ struct Ui {
     tray: TrayIcon,
     toggle: MenuItem,
     status: MenuItem,
+    /// 배터리 한도(%)와 그 메뉴 항목.
+    limits: Vec<(u8, CheckMenuItem)>,
     login: CheckMenuItem,
     quit: MenuItem,
     shown: View,
 }
 
 impl Ui {
-    fn new(wanted: bool, login_on: bool) -> Result<Self, Box<dyn Error>> {
+    fn new(settings: Settings, login_on: bool) -> Result<Self, Box<dyn Error>> {
         let shown = View::off("확인 중…");
-        let toggle = MenuItem::new(toggle_text(wanted), true, None);
+        let toggle = MenuItem::new("", true, None);
         let status = MenuItem::new(&shown.status, false, None);
+        let limits: Vec<_> = BATTERY_LIMITS
+            .into_iter()
+            .rev()
+            .map(|percent| {
+                (
+                    percent,
+                    CheckMenuItem::new(limit_text(percent), true, false, None),
+                )
+            })
+            .collect();
+        let limit_menu = Submenu::new("배터리 사용 시 유지 한도", true);
+        for (_, item) in &limits {
+            limit_menu.append(item)?;
+        }
         let login = CheckMenuItem::new("로그인 시 자동 실행", true, login_on, None);
         let quit = MenuItem::new("종료", true, None);
         let menu = Menu::new();
@@ -175,6 +197,7 @@ impl Ui {
             &status,
             &toggle,
             &PredefinedMenuItem::separator(),
+            &limit_menu,
             &login,
             &PredefinedMenuItem::separator(),
             &quit,
@@ -184,14 +207,24 @@ impl Ui {
             .with_icon_templated(shell_icon(false)?) // 밝은/어두운 메뉴 막대에 맞춰 색이 바뀐다
             .with_tooltip(tooltip(&shown))
             .build()?;
-        Ok(Self {
+        let ui = Self {
             tray,
             toggle,
             status,
+            limits,
             login,
             quit,
             shown,
-        })
+        };
+        ui.show_settings(settings);
+        Ok(ui)
+    }
+
+    fn show_settings(&self, settings: Settings) {
+        self.toggle.set_text(toggle_text(settings.wanted));
+        for (percent, item) in &self.limits {
+            item.set_checked(*percent == settings.min_battery);
+        }
     }
 
     fn show(&mut self, view: View) {
@@ -213,6 +246,15 @@ impl Ui {
 
 fn toggle_text(wanted: bool) -> &'static str {
     if wanted { "끄기" } else { "켜기" }
+}
+
+fn limit_text(percent: u8) -> String {
+    let default = if percent == DEFAULT_BATTERY_LIMIT {
+        " (기본)"
+    } else {
+        ""
+    };
+    format!("{percent}%까지{default}")
 }
 
 fn tooltip(view: &View) -> String {

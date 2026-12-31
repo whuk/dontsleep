@@ -14,7 +14,7 @@
 
 ## Global Constraints
 
-- 전원이 빠지고 덮개가 닫힌 뒤 유예 시간: 10분
+- 배터리 한도: 5, 10, 15, 20% 중 선택, 기본 20%. 남은 양이 한도 이하이면 해제한다.
 - 앱은 `HOLD`를 10초마다 보내고, 도우미는 30초 동안 못 받으면 복원한다.
 - 아이콘은 실제 `SleepDisabled` 값을 다시 읽어 확인한 뒤에만 채운다.
 - 도우미는 `HOLD`, `RELEASE`, `SLEEP`, `STATUS`만 처리하고 받은 문자열을 셸에 넘기지 않는다. `/usr/bin/pmset`은 절대 경로와 고정 인자로만 실행한다.
@@ -27,7 +27,7 @@
 1. 앱이 강제 종료됨: 30초 안에 원래 설정으로 돌아와야 한다. (Task 3)
 2. 도우미가 강제 종료되거나 맥이 재부팅됨: 도우미가 다시 뜰 때 남은 설정을 되돌려야 한다. (Task 3)
 3. 켜기 전부터 `SleepDisabled`가 켜져 있었음: 끌 때 0이 아니라 원래 값으로 돌아가야 한다. (Task 3)
-4. 전원이 10분 안에 여러 번 빠졌다 꽂힘: 매번 10분을 새로 세야 한다. (Task 2)
+4. 배터리가 한도에 닿은 뒤 전원을 꽂거나 한도를 낮춤: 다시 유지해야 한다. (Task 2)
 5. 도우미가 없거나 응답하지 않음: 앱이 멈추지 않고 꺼짐 아이콘과 이유를 보여야 한다. (Task 4, 5)
 
 ## 파일 구조
@@ -56,45 +56,17 @@
 - [ ] **Step 1: 비교 시험.** Caffeine 등 잠자기 방지 앱을 끄고 전원을 뺀 뒤 `sudo bash scripts/lid-test.sh 3 --control`을 실행하고 덮개를 닫는다. 예상: `결과: 잠들었음`. 깨어 있었다면 다른 원인이 맥을 깨워 두는 것이므로 먼저 찾는다.
 - [ ] **Step 2: 전원 연결 시험.** `sudo bash scripts/lid-test.sh 10`. 통과: `결과: 깨어 있었음`
 - [ ] **Step 3: 배터리 시험.** 전원을 빼고 같은 명령을 실행한다. 통과: `결과: 깨어 있었음`
-- [ ] **Step 4: 판정.** Step 2가 실패하면 여기서 멈추고 설계를 다시 정한다. Step 3만 실패하면 배터리 10분 유예를 뺄지 사용자에게 묻는다. 결과를 설계 문서의 "제약과 확인된 사실"에 적는다.
+- [ ] **Step 4: 판정.** Step 2가 실패하면 여기서 멈추고 설계를 다시 정한다. Step 3만 실패하면 배터리로 유지하는 기능을 뺄지 사용자에게 묻는다. 결과를 설계 문서의 "제약과 확인된 사실"에 적는다.
 
 ### Task 2: 프로젝트와 유지 규칙
 
 **Files:** Create: `Cargo.toml`, `.gitignore`(`/target`, `lid-test-*.csv`), `src/lib.rs`, `src/policy.rs`(테스트 포함)
 
-**Interfaces — Produces:**
-
-```rust
-pub const GRACE: Duration = Duration::from_secs(600);
-pub enum Thermal { Ok, Serious, Critical }
-pub struct Inputs { pub wanted: bool, pub lid_closed: bool, pub on_ac: bool, pub thermal: Thermal }
-pub enum Decision { Hold, Release, ReleaseAndSleep }
-impl Policy {
-    pub fn new() -> Self;
-    pub fn step(&mut self, input: Inputs, now: Instant) -> Decision;
-    pub fn grace_left(&self, now: Instant) -> Option<Duration>; // 메뉴 표시용
-}
-```
-
-- [ ] **Step 1: 환경 준비.** `rustup default stable` 후 `cargo --version`이 동작해야 한다(Homebrew rustup은 `$(brew --prefix rustup)/bin`을 PATH에 추가). `git init`, `cargo init --name dontsleep`
-- [ ] **Step 2: 실패하는 테스트 작성.** 도우미 `inp(wanted, lid_closed, on_ac)`는 `Thermal::Ok`를 쓴다. `t(s)`는 시작 시각에 `s`초를 더한 값이다.
-
-| 테스트 | 순서와 기대값 |
-|---|---|
-| `off_releases` | 꺼짐 → `Release` |
-| `on_ac_lid_closed_holds` | 켜짐, 닫힘, 전원: t(0), t(100000) 모두 `Hold` |
-| `battery_lid_open_holds` | 켜짐, 열림, 배터리: t(0), t(100000) 모두 `Hold` |
-| `battery_lid_closed_sleeps_after_grace` | t(0) `Hold`, t(599) `Hold`, t(600) `ReleaseAndSleep`, t(605) `Release` |
-| `grace_restarts_after_ac_returns` | 배터리 t(0), 전원 t(500), 배터리 t(505), t(1104) `Hold`, t(1105) `ReleaseAndSleep` |
-| `opening_lid_cancels_grace` | 배터리 닫힘 t(0), 열림 t(500), 닫힘 t(505), t(1104) `Hold` |
-| `ac_return_after_expiry_holds_again` | 만료 뒤 전원 연결 → `Hold` |
-| `critical_heat_releases_now` | 닫힘, 전원, `Critical` → `ReleaseAndSleep`, 다음은 `Release`. 열림이면 `Release` |
-| `heat_latches_until_ok` | `Critical` 뒤 `Serious` → `Release`, `Ok` → `Hold` |
-| `serious_heat_alone_holds` | 처음부터 `Serious` → `Hold` |
+완료됨. 처음의 10분 유예는 배터리 한도로 바뀌었다. 현재 규칙, 타입, 테스트는 `src/policy.rs`를 따른다.
 
 - [ ] **Step 3:** `cargo test policy` → 컴파일 실패 확인
-- [ ] **Step 4:** `src/policy.rs` 구현. 상태는 `battery_since: Option<Instant>`, `hot: bool`, `slept: bool` 셋이다. `slept`는 `Hold`를 돌려줄 때 지운다.
-- [ ] **Step 5:** `cargo test policy` → 10개 통과
+- [ ] **Step 4:** `src/policy.rs` 구현
+- [ ] **Step 5:** `cargo test policy` → 모두 통과
 - [ ] **Step 6:** 커밋 `feat: add keep-awake policy`
 
 ### Task 3: root 도우미
@@ -194,7 +166,7 @@ pub fn is_enabled(dir: &Path) -> bool;
   - `HOLD` 응답이 `Held`이고 `sleep_disabled`가 true일 때만 채운 아이콘을 쓴다.
   - 유지 중 덮개가 닫히는 순간 `/usr/bin/pmset displaysleepnow`를 한 번 실행한다.
   - 메뉴: `켜기`/`끄기`, 상태 한 줄, `로그인 시 자동 실행`(체크), `도우미 설치…`(연결 안 될 때만), `종료`
-  - 상태 문구: `꺼짐`, `켜짐 - 덮개를 닫아도 됩니다`, `배터리 - N분 뒤 잠자기 허용`, `과열로 해제됨`, `도우미가 설치되지 않음`, `적용 실패: <이유>`
+  - 상태 문구: `꺼짐`, `켜짐 - 덮개를 닫아도 됩니다`, `켜짐 - 배터리 N%, M%까지 유지`, `배터리 부족 - 잠자기 허용됨`, `과열로 해제됨`, `도우미가 설치되지 않음`, `적용 실패: <이유>`
   - 종료할 때 `RELEASE`를 보내되 마지막 켜짐 선택은 저장해 둔다.
 - [ ] **Step 5:** `cargo test` 통과. 도우미 없이 `cargo run` → 켜기를 눌러도 윤곽선 아이콘과 `도우미가 설치되지 않음`이 보이고 메뉴가 멈추지 않음
 - [ ] **Step 6:** 커밋 `feat: add menu bar app`
@@ -217,8 +189,9 @@ pub fn is_enabled(dir: &Path) -> bool;
 ### Task 7: 맥 실사용 시험
 
 - [ ] 전원 연결, 덮개 닫고 1시간 뒤 휴대폰으로 Claude에 명령을 보내 응답을 받는다.
-- [ ] 덮개를 닫은 채 전원을 뺀다. 10분 뒤 잠들고, `pmset -g log`에 그 시각의 잠자기가 남는다.
-- [ ] 5분 만에 전원을 다시 꽂으면 계속 깨어 있다.
+- [ ] 덮개를 닫은 채 전원을 뺀다. 한도에 닿을 때까지 깨어 있다가 잠들고, `pmset -g log`에 그때의 잠자기와 잔량이 남는다.
+- [ ] 한도 5%에서도 macOS의 배터리 부족 잠자기보다 먼저 동작하는지 본다.
+- [ ] 가방처럼 열이 빠지지 않는 곳에서의 온도 해제는 시험하지 않는다. 위험을 README에 적는다.
 - [ ] 잠든 뒤 덮개를 닫은 채 전원만 다시 꽂아 다시 켜지는지 본다. 잠든 맥에서는 앱이 돌지 않으므로 안 될 수 있다. 결과를 README에 적는다.
 - [ ] 켜진 상태에서 `kill -9 <앱 pid>` → 30초 안에 `SleepDisabled`가 `No`
 - [ ] 켜진 상태에서 `sudo kill -9 <도우미 pid>` → 도우미가 다시 뜨고, 앱의 다음 `HOLD`로 다시 `Yes`

@@ -1,10 +1,5 @@
 //! 맥을 깨워 둘지 정하는 규칙. OS 코드는 넣지 않는다.
 
-use std::time::{Duration, Instant};
-
-/// 덮개가 닫힌 채 전원이 빠진 뒤 잠자기를 허용하기까지의 시간.
-pub const GRACE: Duration = Duration::from_secs(600);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Thermal {
     Ok,
@@ -12,11 +7,20 @@ pub enum Thermal {
     Critical,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    Ac,
+    /// 배터리로 동작 중이며 남은 양(%).
+    Battery(u8),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Inputs {
     pub wanted: bool,
+    /// 배터리가 이 값(%)에 닿으면 잠자기를 허용한다.
+    pub min_battery: u8,
     pub lid_closed: bool,
-    pub on_ac: bool,
+    pub power: Power,
     pub thermal: Thermal,
 }
 
@@ -29,7 +33,6 @@ pub enum Decision {
 
 #[derive(Debug, Default)]
 pub struct Policy {
-    battery_since: Option<Instant>,
     hot: bool,
     slept: bool,
 }
@@ -39,29 +42,18 @@ impl Policy {
         Self::default()
     }
 
-    pub fn step(&mut self, input: Inputs, now: Instant) -> Decision {
+    pub fn step(&mut self, input: Inputs) -> Decision {
         self.hot = match input.thermal {
             Thermal::Critical => true,
             Thermal::Serious => self.hot,
             Thermal::Ok => false,
         };
         if !input.wanted {
-            *self = Self {
-                hot: self.hot,
-                ..Self::default()
-            };
+            self.slept = false;
             return Decision::Release;
         }
-        if input.lid_closed && !input.on_ac {
-            self.battery_since.get_or_insert(now);
-        } else {
-            self.battery_since = None;
-        }
-
-        let expired = self
-            .battery_since
-            .is_some_and(|since| now.duration_since(since) >= GRACE);
-        if !self.hot && !expired {
+        let low = matches!(input.power, Power::Battery(left) if left <= input.min_battery);
+        if !self.hot && !low {
             self.slept = false;
             return Decision::Hold;
         }
@@ -70,12 +62,6 @@ impl Policy {
             return Decision::ReleaseAndSleep;
         }
         Decision::Release
-    }
-
-    /// 잠자기를 허용하기까지 남은 시간. 유예 중이 아니면 `None`.
-    pub fn grace_left(&self, now: Instant) -> Option<Duration> {
-        self.battery_since
-            .map(|since| GRACE.saturating_sub(now.duration_since(since)))
     }
 
     /// 과열로 해제된 상태인지.
@@ -87,13 +73,18 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::Decision::*;
+    use super::Power::*;
     use super::*;
 
-    fn inp(wanted: bool, lid_closed: bool, on_ac: bool) -> Inputs {
+    const CLOSED: bool = true;
+    const OPEN: bool = false;
+
+    fn on(lid_closed: bool, power: Power) -> Inputs {
         Inputs {
-            wanted,
+            wanted: true,
+            min_battery: 20,
             lid_closed,
-            on_ac,
+            power,
             thermal: Thermal::Ok,
         }
     }
@@ -101,133 +92,105 @@ mod tests {
     fn hot(lid_closed: bool, thermal: Thermal) -> Inputs {
         Inputs {
             thermal,
-            ..inp(true, lid_closed, true)
+            ..on(lid_closed, Ac)
         }
     }
 
-    /// (초, 입력, 기대값) 순서대로 확인한다.
-    fn run(steps: &[(u64, Inputs, Decision)]) {
-        let start = Instant::now();
+    /// (입력, 기대값)을 순서대로 확인한다.
+    fn run(steps: &[(Inputs, Decision)]) {
         let mut policy = Policy::new();
-        for (i, (secs, input, want)) in steps.iter().enumerate() {
-            let got = policy.step(*input, start + Duration::from_secs(*secs));
-            assert_eq!(got, *want, "step {i} at {secs}s");
+        for (i, (input, want)) in steps.iter().enumerate() {
+            assert_eq!(policy.step(*input), *want, "step {i}");
         }
-    }
-
-    fn bc() -> Inputs {
-        inp(true, true, false)
     }
 
     #[test]
     fn off_releases() {
-        run(&[(0, inp(false, true, true), Release)]);
+        let off = Inputs {
+            wanted: false,
+            ..on(CLOSED, Ac)
+        };
+        run(&[(off, Release)]);
     }
 
     #[test]
-    fn on_ac_lid_closed_holds() {
+    fn on_ac_holds() {
+        run(&[(on(CLOSED, Ac), Hold), (on(OPEN, Ac), Hold)]);
+    }
+
+    #[test]
+    fn battery_holds_until_limit_then_sleeps_once() {
         run(&[
-            (0, inp(true, true, true), Hold),
-            (100_000, inp(true, true, true), Hold),
+            (on(CLOSED, Battery(80)), Hold),
+            (on(CLOSED, Battery(21)), Hold),
+            (on(CLOSED, Battery(20)), ReleaseAndSleep),
+            (on(CLOSED, Battery(20)), Release),
+            (on(CLOSED, Battery(19)), Release),
         ]);
     }
 
     #[test]
-    fn battery_lid_open_holds() {
+    fn limit_follows_setting() {
+        for limit in [5, 10, 15, 20] {
+            let at = |percent| Inputs {
+                min_battery: limit,
+                ..on(CLOSED, Battery(percent))
+            };
+            run(&[(at(limit + 1), Hold), (at(limit), ReleaseAndSleep)]);
+        }
+    }
+
+    #[test]
+    fn low_battery_with_lid_open_only_releases() {
+        run(&[(on(OPEN, Battery(20)), Release)]);
+    }
+
+    #[test]
+    fn closing_lid_on_low_battery_sleeps() {
         run(&[
-            (0, inp(true, false, false), Hold),
-            (100_000, inp(true, false, false), Hold),
+            (on(OPEN, Battery(15)), Release),
+            (on(CLOSED, Battery(15)), ReleaseAndSleep),
         ]);
     }
 
     #[test]
-    fn battery_lid_closed_sleeps_after_grace() {
+    fn plugging_in_holds_again() {
         run(&[
-            (0, bc(), Hold),
-            (599, bc(), Hold),
-            (600, bc(), ReleaseAndSleep),
-            (605, bc(), Release),
+            (on(CLOSED, Battery(20)), ReleaseAndSleep),
+            (on(CLOSED, Ac), Hold),
+            (on(CLOSED, Battery(20)), ReleaseAndSleep),
         ]);
     }
 
     #[test]
-    fn grace_restarts_after_ac_returns() {
-        run(&[
-            (0, bc(), Hold),
-            (500, inp(true, true, true), Hold),
-            (505, bc(), Hold),
-            (1104, bc(), Hold),
-            (1105, bc(), ReleaseAndSleep),
-        ]);
-    }
-
-    #[test]
-    fn opening_lid_cancels_grace() {
-        run(&[
-            (0, bc(), Hold),
-            (500, inp(true, false, false), Hold),
-            (505, bc(), Hold),
-            (1104, bc(), Hold),
-        ]);
-    }
-
-    #[test]
-    fn ac_return_after_expiry_holds_again() {
-        run(&[
-            (0, bc(), Hold),
-            (600, bc(), ReleaseAndSleep),
-            (900, inp(true, true, true), Hold),
-        ]);
+    fn lowering_limit_holds_again() {
+        let lowered = Inputs {
+            min_battery: 10,
+            ..on(OPEN, Battery(18))
+        };
+        run(&[(on(OPEN, Battery(18)), Release), (lowered, Hold)]);
     }
 
     #[test]
     fn critical_heat_releases_now() {
         run(&[
-            (0, hot(true, Thermal::Critical), ReleaseAndSleep),
-            (5, hot(true, Thermal::Critical), Release),
+            (hot(CLOSED, Thermal::Critical), ReleaseAndSleep),
+            (hot(CLOSED, Thermal::Critical), Release),
         ]);
-        run(&[(0, hot(false, Thermal::Critical), Release)]);
+        run(&[(hot(OPEN, Thermal::Critical), Release)]);
     }
 
     #[test]
     fn heat_latches_until_ok() {
         run(&[
-            (0, hot(false, Thermal::Critical), Release),
-            (5, hot(false, Thermal::Serious), Release),
-            (10, hot(false, Thermal::Ok), Hold),
+            (hot(OPEN, Thermal::Critical), Release),
+            (hot(OPEN, Thermal::Serious), Release),
+            (hot(OPEN, Thermal::Ok), Hold),
         ]);
     }
 
     #[test]
     fn serious_heat_alone_holds() {
-        run(&[(0, hot(true, Thermal::Serious), Hold)]);
-    }
-
-    #[test]
-    fn switching_off_forgets_grace() {
-        run(&[
-            (0, bc(), Hold),
-            (300, inp(false, true, false), Release),
-            (400, bc(), Hold),
-            (999, bc(), Hold),
-            (1000, bc(), ReleaseAndSleep),
-        ]);
-    }
-
-    #[test]
-    fn grace_left_counts_down() {
-        let start = Instant::now();
-        let mut policy = Policy::new();
-        policy.step(inp(true, true, true), start);
-        assert_eq!(policy.grace_left(start), None);
-        policy.step(bc(), start);
-        assert_eq!(
-            policy.grace_left(start + Duration::from_secs(60)),
-            Some(Duration::from_secs(540))
-        );
-        assert_eq!(
-            policy.grace_left(start + Duration::from_secs(700)),
-            Some(Duration::ZERO)
-        );
+        run(&[(hot(CLOSED, Thermal::Serious), Hold)]);
     }
 }
