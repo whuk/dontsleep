@@ -1,0 +1,5 @@
+/target
+/dist
+lid-test-*.csv
+.superpowers/
+.DS_Store
