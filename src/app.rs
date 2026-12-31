@@ -27,7 +27,11 @@ const ICON_SIZE: u32 = 44;
 
 enum UiEvent {
     Menu(MenuEvent),
-    View(View),
+    View {
+        view: View,
+        /// 도우미가 응답하는지.
+        helper_ok: bool,
+    },
     /// 도우미 설치 창이 닫혔다.
     InstallDone,
     /// 작업 스레드가 설정을 되돌리고 끝났다.
@@ -85,20 +89,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
-            Event::UserEvent(UiEvent::View(view)) => {
+            Event::UserEvent(UiEvent::View { view, helper_ok }) => {
                 if let Some(ui) = &mut ui {
+                    ui.show_helper(helper_ok);
                     ui.show(view);
                 }
             }
             Event::UserEvent(UiEvent::InstallDone) => {
-                if let Some(ui) = &ui {
-                    ui.show_installed();
+                if let Some(ui) = &mut ui {
+                    ui.installing = false;
                 }
                 let _ = commands.send(WorkerCommand::Apply(current)); // 바로 다시 확인한다
             }
             Event::UserEvent(UiEvent::Stopped) => *flow = ControlFlow::Exit,
             Event::UserEvent(UiEvent::Menu(e)) => {
-                let Some(ui) = &ui else { return };
+                let Some(ui) = &mut ui else { return };
                 let limit = ui.limits.iter().find(|(_, item)| e.id == item.id());
                 if e.id == ui.toggle.id() || limit.is_some() {
                     match limit {
@@ -116,6 +121,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                     ui.login.set_checked(login::is_enabled(&agents));
                 } else if e.id == ui.install.id() {
+                    ui.installing = true;
                     ui.install.set_enabled(false);
                     let (exe, done) = (exe.clone(), install_proxy.clone());
                     thread::spawn(move || {
@@ -148,7 +154,8 @@ fn work(mut settings: Settings, inbox: Receiver<WorkerCommand>, ui: EventLoopPro
     let mut mac = Mac;
     loop {
         let view = controller.tick(settings, &mut mac);
-        let _ = ui.send_event(UiEvent::View(view));
+        let helper_ok = client::send(Path::new(SOCKET), Request::Status).is_ok();
+        let _ = ui.send_event(UiEvent::View { view, helper_ok });
         match inbox.recv_timeout(TICK) {
             Ok(WorkerCommand::Apply(new)) => settings = new,
             Err(RecvTimeoutError::Timeout) => {}
@@ -193,6 +200,8 @@ struct Ui {
     /// 배터리 한도(%)와 그 메뉴 항목.
     limits: Vec<(u8, CheckMenuItem)>,
     install: MenuItem,
+    /// 설치 창이 떠 있는 동안에는 메뉴 항목을 막아 둔다.
+    installing: bool,
     login: CheckMenuItem,
     quit: MenuItem,
     shown: View,
@@ -217,7 +226,7 @@ impl Ui {
         for (_, item) in &limits {
             limit_menu.append(item)?;
         }
-        let install = MenuItem::new("", true, None);
+        let install = MenuItem::new("도우미 확인 중…", false, None);
         let login = CheckMenuItem::new("로그인 시 자동 실행", true, login_on, None);
         let quit = MenuItem::new("종료", true, None);
         let menu = Menu::new();
@@ -242,12 +251,12 @@ impl Ui {
             status,
             limits,
             install,
+            installing: false,
             login,
             quit,
             shown,
         };
         ui.show_settings(settings);
-        ui.show_installed();
         Ok(ui)
     }
 
@@ -258,14 +267,17 @@ impl Ui {
         }
     }
 
-    fn show_installed(&self) {
-        let installed = installer::is_installed();
-        self.install.set_enabled(!installed);
-        self.install.set_text(if installed {
-            "도우미 설치됨"
-        } else {
-            "도우미 설치…"
-        });
+    fn show_helper(&self, ok: bool) {
+        if self.installing {
+            return;
+        }
+        self.install.set_enabled(!ok);
+        self.install
+            .set_text(match (ok, installer::is_installed()) {
+                (true, _) => "도우미 설치됨",
+                (false, true) => "도우미 다시 설치…",
+                (false, false) => "도우미 설치…",
+            });
     }
 
     fn show(&mut self, mut view: View) {

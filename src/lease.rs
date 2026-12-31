@@ -1,6 +1,7 @@
 //! 잠자기 방지를 빌려주는 규칙. 앱이 갱신을 멈추면 원래 값으로 되돌린다.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -65,7 +66,7 @@ impl<S: SleepSwitch> Lease<S> {
         match std::fs::read_to_string(&self.marker) {
             Ok(original) => {
                 // 내용이 깨졌으면 잠들 수 있는 쪽이 안전하다.
-                self.switch.set_sleep_disabled(original.trim() == "1")?;
+                self.change(original.trim() == "1")?;
                 std::fs::remove_file(&self.marker)?;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -77,7 +78,9 @@ impl<S: SleepSwitch> Lease<S> {
 
     fn hold(&mut self, now: Instant) -> io::Result<()> {
         if let Err(e) = self.apply() {
-            let _ = self.restore();
+            if self.restore().is_err() {
+                self.expires = Some(now); // 다음 tick부터 되돌릴 때까지 다시 시도한다
+            }
             return Err(e);
         }
         self.expires = Some(now + LEASE);
@@ -88,13 +91,21 @@ impl<S: SleepSwitch> Lease<S> {
         let disabled = self.switch.sleep_disabled()?;
         if !self.marker.exists() {
             // 바꾸기 전에 적어야 중간에 죽어도 되돌릴 수 있다.
-            std::fs::write(&self.marker, if disabled { "1" } else { "0" })?;
+            let mut file = File::create(&self.marker)?;
+            file.write_all(if disabled { b"1" } else { b"0" })?;
+            file.sync_all()?;
         }
         if !disabled {
-            self.switch.set_sleep_disabled(true)?;
-            if !self.switch.sleep_disabled()? {
-                return Err(io::Error::other("잠자기 설정이 바뀌지 않음"));
-            }
+            self.change(true)?;
+        }
+        Ok(())
+    }
+
+    /// 바꾼 뒤 다시 읽어 확인한다.
+    fn change(&mut self, on: bool) -> io::Result<()> {
+        self.switch.set_sleep_disabled(on)?;
+        if self.switch.sleep_disabled()? != on {
+            return Err(io::Error::other("잠자기 설정이 바뀌지 않음"));
         }
         Ok(())
     }
@@ -111,6 +122,7 @@ mod tests {
         disabled: bool,
         stuck: bool,
         fail_set: bool,
+        applies_despite_error: bool,
         calls: Vec<&'static str>,
     }
 
@@ -125,6 +137,9 @@ mod tests {
             let mut state = self.0.borrow_mut();
             state.calls.push(if on { "on" } else { "off" });
             if state.fail_set {
+                if on && state.applies_despite_error {
+                    state.disabled = true;
+                }
                 return Err(io::Error::other("실패"));
             }
             if !state.stuck {
@@ -281,5 +296,39 @@ mod tests {
         lease.tick(b.t(31)).unwrap();
         assert!(!b.disabled());
         assert!(!lease.is_held());
+    }
+
+    #[test]
+    fn restore_that_did_not_apply_is_retried() {
+        let b = Bench::new();
+        let mut lease = b.open();
+        lease.handle(Request::Hold, b.t(0));
+        b.fake.0.borrow_mut().stuck = true;
+        assert!(matches!(
+            lease.handle(Request::Release, b.t(1)),
+            Response::Err(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&b.marker).unwrap(), "0");
+        b.fake.0.borrow_mut().stuck = false;
+        lease.tick(b.t(30)).unwrap();
+        assert!(!b.disabled());
+    }
+
+    #[test]
+    fn failed_rollback_of_first_hold_is_retried() {
+        let b = Bench::new();
+        let mut lease = b.open();
+        // 켜졌지만 pmset이 실패했다고 알리고, 되돌리기도 실패하는 경우
+        b.fake.0.borrow_mut().fail_set = true;
+        b.fake.0.borrow_mut().applies_despite_error = true;
+        assert!(matches!(
+            lease.handle(Request::Hold, b.t(0)),
+            Response::Err(_)
+        ));
+        assert!(b.disabled());
+        b.fake.0.borrow_mut().fail_set = false;
+        lease.tick(b.t(1)).unwrap();
+        assert!(!b.disabled());
+        assert!(!b.marker.exists());
     }
 }

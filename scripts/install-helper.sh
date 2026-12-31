@@ -21,6 +21,8 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   sleep 1
 done
 
+rm -f /var/run/dontsleep.sock # 비정상 종료로 남은 파일이 있으면 아래 확인이 틀린다
+
 mkdir -p /Library/PrivilegedHelperTools
 rm -f "$helper"
 install -o root -g wheel -m 755 "$source" "$helper"

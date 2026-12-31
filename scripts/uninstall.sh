@@ -3,6 +3,7 @@
 set -uo pipefail
 [ "$(id -u)" != 0 ] || { echo "sudo 없이 실행해 주세요. 필요할 때 암호를 묻습니다"; exit 64; }
 label=com.dontsleep.helper
+sleep_disabled() { ioreg -r -n IOPMrootDomain -d 1 | awk -F' = ' '/"SleepDisabled"/ { print $2; exit }'; }
 
 sudo -v || exit 77
 pkill -x dontsleep
@@ -16,10 +17,14 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 done
 # 도우미가 되돌리지 못하고 끝났다면 적어 둔 값으로 되돌린다.
 if sudo test -e /var/db/dontsleep/held; then
-  if [ "$(sudo cat /var/db/dontsleep/held)" = 1 ]; then
-    sudo pmset -a disablesleep 1
-  else
-    sudo pmset -a disablesleep 0
+  want=0 expected=No
+  if [ "$(sudo cat /var/db/dontsleep/held)" = 1 ]; then want=1 expected=Yes; fi
+  sudo pmset -a disablesleep "$want"
+  sleep 1
+  if [ "$(sleep_disabled)" != "$expected" ]; then
+    echo "잠자기 설정을 되돌리지 못해 도우미를 지우지 않았습니다." >&2
+    echo "이 명령을 실행한 뒤 다시 시도해 주세요: sudo pmset -a disablesleep $want" >&2
+    exit 1
   fi
 fi
 sudo rm -rf /var/db/dontsleep
@@ -27,4 +32,4 @@ sudo rm -f "/Library/LaunchDaemons/$label.plist" "/Library/PrivilegedHelperTools
   /var/run/dontsleep.sock /var/log/dontsleep-helper.log
 
 echo "지웠습니다. dontsleep.app은 직접 휴지통에 넣어 주세요."
-ioreg -r -n IOPMrootDomain -d 1 | grep '"SleepDisabled"' # No가 정상
+echo "시스템의 잠자기 방지: $(sleep_disabled) (No가 정상)"
