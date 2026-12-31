@@ -55,3 +55,7 @@ sudo pmset -a disablesleep 0
 
 - 잠자기 방지에 쓰는 `pmset disablesleep`은 Apple이 보장하는 기능이 아닙니다. macOS 27.3.1(M3 Max)에서 동작을 확인했으며, 업데이트로 바뀔 수 있습니다.
 - 노치가 있는 맥에서 메뉴 막대 아이콘이 많으면 조개가 가려질 수 있습니다.
+
+## 라이선스
+
+[MIT](LICENSE)
