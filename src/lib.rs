@@ -1,4 +1,5 @@
 pub mod icon;
+pub mod lease;
 pub mod policy;
 pub mod protocol;
 pub mod settings;
